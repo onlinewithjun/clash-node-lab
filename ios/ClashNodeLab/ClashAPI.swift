@@ -9,17 +9,55 @@ struct Node: Identifiable, Hashable, Codable, Sendable {
     var provider: String? = nil
 
     var id: Self { self }
+
+    var region: NodeRegion {
+        let label = name.precomposedStringWithCompatibilityMapping
+        return NodeRegion.allCases.first {
+            !$0.pattern.isEmpty && label.range(of: $0.pattern, options: [.regularExpression, .caseInsensitive]) != nil
+        } ?? .other
+    }
+}
+
+enum NodeRegion: String, CaseIterable, Identifiable {
+    case hongKong = "香港", japan = "日本", taiwan = "台湾", singapore = "新加坡", usa = "美国", other = "其他 / 未标注"
+
+    var id: Self { self }
+    var pattern: String {
+        switch self {
+        case .hongKong: #"🇭🇰|香港|(?<![a-z0-9])(?:hk|hkg|hong[ _-]*kong)(?=\d*([^a-z0-9]|$))"#
+        case .japan: #"🇯🇵|日本|东京|東京|大阪|名古屋|(?<![a-z0-9])(?:jp|jpn|japan|tokyo)(?=\d*([^a-z0-9]|$))"#
+        case .taiwan: #"🇹🇼|台湾|台灣|臺灣|台北|臺北|高雄|(?<![a-z0-9])(?:tw|twn|taiwan|taipei)(?=\d*([^a-z0-9]|$))"#
+        case .singapore: #"🇸🇬|新加坡|狮城|獅城|(?<![a-z0-9])(?:sg|sgp|singapore)(?=\d*([^a-z0-9]|$))"#
+        case .usa: #"🇺🇸|美国|美國|洛杉矶|洛杉磯|纽约|紐約|(?<![a-z0-9])(?:us|usa|united[ _-]+states)(?=\d*([^a-z0-9]|$))"#
+        case .other: ""
+        }
+    }
+
+    static func sample(_ nodes: [Node], count: Int) -> [Node] {
+        let buckets = Dictionary(grouping: nodes, by: \.region)
+        var result: [Node] = []
+        for index in 0..<count {
+            for region in allCases where region != .hongKong && result.count < count {
+                if let bucket = buckets[region], index < bucket.count { result.append(bucket[index]) }
+            }
+            if result.count == count { break }
+        }
+        return result
+    }
 }
 
 struct Measurement: Identifiable, Codable, Sendable {
     let node: Node
     var delay: Int? = nil
     var failure: String? = nil
+    var mbps: Double? = nil
+    var status: String? = nil
 
     var id: Node { node }
 
     static func ranked(_ measurements: [Self]) -> [Self] {
         measurements.sorted {
+            if $0.mbps != $1.mbps { return ($0.mbps ?? -1) > ($1.mbps ?? -1) }
             if $0.delay != $1.delay { return ($0.delay ?? Int.max) < ($1.delay ?? Int.max) }
             let order = $0.node.name.localizedStandardCompare($1.node.name)
             if order != .orderedSame { return order == .orderedAscending }
@@ -29,9 +67,9 @@ struct Measurement: Identifiable, Codable, Sendable {
 }
 
 enum ProbeTarget: String, CaseIterable, Identifiable, Codable, Sendable {
-    case health, chatGPT, codex, antigravity, google
+    case health, chatGPT, codex, antigravity, google, download
 
-    static let sites = allCases.filter { $0 != .health }
+    static let sites: [Self] = [.chatGPT, .codex, .antigravity, .google]
     var id: Self { self }
 
     var title: String {
@@ -41,6 +79,7 @@ enum ProbeTarget: String, CaseIterable, Identifiable, Codable, Sendable {
         case .codex: "Codex"
         case .antigravity: "Antigravity"
         case .google: "Google"
+        case .download: "下载速率"
         }
     }
 
@@ -51,6 +90,7 @@ enum ProbeTarget: String, CaseIterable, Identifiable, Codable, Sendable {
         case .codex: "https://chatgpt.com/backend-api/codex/responses"
         case .antigravity: "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist"
         case .google: "https://www.google.com/"
+        case .download: "https://speed.cloudflare.com/__down"
         }
         return URL(string: address)!
     }
@@ -66,6 +106,9 @@ struct ProbeReport: Identifiable, Codable, Sendable {
     let demo: Bool
     var stopped = false
     var results: [ProbeTarget: [Measurement]] = [:]
+    var exits: [Node: ExitObservation]? = nil
+    var fixedRoute: Bool? = nil
+    var routedNodeLimit: Int? = nil
 
     var completedCount: Int { results.values.reduce(0) { $0 + $1.count } }
 
@@ -75,8 +118,92 @@ struct ProbeReport: Identifiable, Codable, Sendable {
     }
 
     func ranking(for target: ProbeTarget) -> [Measurement] {
-        Measurement.ranked(results[target, default: []])
+        let rows = results[target, default: []]
+        guard target != .health, fixedRoute == true else { return Measurement.ranked(rows) }
+        return Measurement.ranked(rows.filter { exits?[$0.node]?.eligible == true })
+            + rows.filter { exits?[$0.node]?.eligible != true }
     }
+
+    func canRank(_ node: Node, for target: ProbeTarget) -> Bool {
+        target == .health || fixedRoute != true || exits?[node]?.eligible == true
+    }
+
+    var overall: [OverallStanding] {
+        guard fixedRoute == true else { return [] }
+        let eligible = finalists.filter { exits?[$0]?.eligible == true }
+        let weightedRanks = (sites + [.download]).map { target in
+            ranking(for: target).filter { ($0.delay != nil || $0.mbps != nil) && canRank($0.node, for: target) }.map(\.node)
+        }
+        return eligible.compactMap { node in
+            let scores = weightedRanks.compactMap { $0.firstIndex(of: node).map { 1 / (1 + Double($0)) } }
+            guard !scores.isEmpty else { return nil }
+            return OverallStanding(node: node, coverage: scores.count, score: scores.reduce(0, +))
+        }.sorted { lhs, rhs in
+            if lhs.coverage != rhs.coverage { return lhs.coverage > rhs.coverage }
+            if lhs.score != rhs.score { return lhs.score > rhs.score }
+            return lhs.node.name.localizedStandardCompare(rhs.node.name) == .orderedAscending
+        }
+    }
+}
+
+struct OverallStanding: Identifiable {
+    let node: Node
+    let coverage: Int
+    let score: Double
+    var id: Node { node }
+}
+
+struct ExitObservation: Codable, Sendable {
+    let region: String?
+    let ip: String?
+    let routeConfirmed: Bool
+    let note: String?
+
+    var eligible: Bool { routeConfirmed && region != nil && region != "HK" }
+}
+
+struct SelectorState: Codable, Sendable {
+    let type: String
+    let now: String?
+    let all: [String]?
+
+    var isSelector: Bool { type.lowercased() == "selector" }
+}
+
+struct RouteRollback: Codable, Sendable {
+    let port: String
+    let group: String
+    let original: String
+    let selected: String
+    let members: [String]
+
+    func matches(_ selector: SelectorState, current port: String) -> Bool {
+        self.port == port && selector.isSelector && (selector.all ?? []).sorted() == members
+    }
+}
+
+struct RouteConnection: Decodable, Sendable {
+    struct Metadata: Decodable, Sendable {
+        let inboundName: String?
+        let inboundPort: String?
+        let sourceIP: String?
+        let host: String?
+    }
+
+    let id: String
+    let metadata: Metadata
+    let chains: [String]
+}
+
+private struct RouteConnectionList: Decodable { let connections: [RouteConnection]? }
+
+private struct ModeResponse: Decodable { let mode: String }
+
+private struct SelectorInventory: Decodable { let proxies: [String: SelectorState] }
+
+private struct RuleDestinations: Decodable {
+    struct Rule: Decodable { let proxy: String }
+    let rules: [Rule]
 }
 
 enum ProbeBatch {
@@ -133,7 +260,7 @@ enum ClashError: LocalizedError {
     }
 }
 
-private final class NoRedirects: NSObject, URLSessionTaskDelegate, Sendable {
+final class NoRedirects: NSObject, URLSessionTaskDelegate, Sendable {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
         completionHandler(nil)
@@ -192,6 +319,55 @@ struct ClashAPI: Sendable {
         return result.delay
     }
 
+    func connections() async throws -> [RouteConnection] {
+        let result: RouteConnectionList = try await get(["connections"])
+        return result.connections ?? []
+    }
+
+    func selector(_ name: String) async throws -> SelectorState {
+        try await get(["proxies", name])
+    }
+
+    func selectors() async throws -> [String: SelectorState] {
+        let inventory: SelectorInventory = try await get(["proxies"])
+        return inventory.proxies.filter { $0.value.isSelector }
+    }
+
+    func operatingMode() async throws -> String {
+        let configuration: ModeResponse = try await get(["configs"])
+        return configuration.mode.lowercased()
+    }
+
+    func isDedicated(_ group: String) async throws -> Bool {
+        let inventory: SelectorInventory = try await get(["proxies"])
+        let mode = try await operatingMode()
+        var routes: [String]
+        switch mode {
+        case "global":
+            guard let active = inventory.proxies["GLOBAL"]?.now else { return false }
+            routes = [active]
+        case "rule":
+            let rules: RuleDestinations = try await get(["rules"])
+            routes = rules.rules.map(\.proxy)
+        case "direct": routes = []
+        default: return false
+        }
+        var visited = Set<String>()
+        while let next = routes.popLast() {
+            if next == group { return false }
+            if visited.insert(next).inserted { routes.append(contentsOf: inventory.proxies[next]?.all ?? []) }
+        }
+        return true
+    }
+
+    func select(_ node: String, in group: String) async throws {
+        var urlRequest = try request(["proxies", group])
+        urlRequest.httpMethod = "PUT"
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        urlRequest.httpBody = try JSONEncoder().encode(["name": node])
+        _ = try await response(to: urlRequest, expected: 204)
+    }
+
     func request(_ path: [String], query: [URLQueryItem] = []) throws -> URLRequest {
         var url = URLComponents()
         url.scheme = "http"
@@ -216,7 +392,15 @@ struct ClashAPI: Sendable {
     }
 
     private func get<T: Decodable>(_ path: [String], query: [URLQueryItem] = []) async throws -> T {
-        let urlRequest = try request(path, query: query)
+        let data = try await response(to: request(path, query: query), expected: 200)
+        do {
+            return try JSONDecoder().decode(T.self, from: data)
+        } catch {
+            throw ClashError.invalidResponse
+        }
+    }
+
+    private func response(to urlRequest: URLRequest, expected: Int) async throws -> Data {
         let (data, response): (Data, URLResponse)
         do {
             (data, response) = try await Self.session.data(for: urlRequest)
@@ -225,12 +409,8 @@ struct ClashAPI: Sendable {
             throw ClashError.connection
         }
         guard let http = response as? HTTPURLResponse else { throw ClashError.invalidResponse }
-        guard http.statusCode == 200 else { throw ClashError.status(http.statusCode) }
-        do {
-            return try JSONDecoder().decode(T.self, from: data)
-        } catch {
-            throw ClashError.invalidResponse
-        }
+        guard http.statusCode == expected else { throw ClashError.status(http.statusCode) }
+        return data
     }
 
     private static func sorted(_ nodes: [Node]) -> [Node] {

@@ -28,6 +28,26 @@ struct CoreCheck {
         precondition(report.finalists.map(\.name) == ["C", "A"])
         let restored = try JSONDecoder().decode(ProbeReport.self, from: JSONEncoder().encode(report))
         precondition(restored.finalists == report.finalists)
+        precondition(restored.exits == nil && restored.fixedRoute == nil)
+
+        let japan = Node(name: "日本 · 1", type: "demo")
+        let taiwan = Node(name: "TW02", type: "demo")
+        let hongKong = Node(name: "香港 JP 03", type: "demo")
+        precondition(NodeRegion.sample([hongKong, japan, taiwan], count: 3) == [japan, taiwan])
+        report.fixedRoute = true
+        report.exits = [
+            ranking[0].node: ExitObservation(region: "HK", ip: nil, routeConfirmed: true, note: nil),
+            ranking[1].node: ExitObservation(region: "JP", ip: nil, routeConfirmed: true, note: nil)
+        ]
+        report.results[.download] = [
+            Measurement(node: ranking[0].node, mbps: 100), Measurement(node: ranking[1].node, mbps: 50)
+        ]
+        precondition(report.ranking(for: .download).first?.mbps == 50)
+        precondition(report.overall.map(\.node) == [ranking[1].node])
+        let rollback = RouteRollback(port: "9090", group: "Group", original: "A", selected: "B", members: ["A", "B"])
+        precondition(rollback.matches(SelectorState(type: "Selector", now: "B", all: ["B", "A"]), current: "9090"))
+        precondition(!rollback.matches(SelectorState(type: "Selector", now: "B", all: ["A", "B", "C"]), current: "9090"))
+        precondition(!rollback.matches(SelectorState(type: "Selector", now: "B", all: ["A", "B"]), current: "9091"))
 
         let nodes = (1...16).map { Node(name: "Node \($0)", type: "demo") }
         let tracker = ProbeTracker()

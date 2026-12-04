@@ -27,6 +27,7 @@ jobs:
       - name: Check Swift sources and run probe self-checks
         run: |
           swiftc -frontend -parse ios/ClashNodeLab/ContentView.swift
+          swiftc -frontend -parse ios/ClashNodeLab/RoutedProbe.swift
           swiftc ios/ClashNodeLab/ClashAPI.swift ios/Checks/CoreCheck.swift -o "$RUNNER_TEMP/clash-node-lab-check"
           "$RUNNER_TEMP/clash-node-lab-check"
 
