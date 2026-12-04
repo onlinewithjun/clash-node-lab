@@ -4,6 +4,13 @@
 
 ## 安装到自己的 iPhone
 
+### Windows 和 GitHub Actions
+
+1. 在私仓的 Actions 中运行 **Build iPhone IPA**，构建完成后下载 `ClashNodeLab-iPhone-unsigned`，解压得到 `ClashNodeLab.ipa`。
+2. 在 Windows 上使用 [Sideloadly](https://sideloadly.io/) 签名并安装到自己的 iPhone。免费 Apple 账户的签名有效期为 7 天。
+
+### Mac 和 Xcode
+
 1. 将整个 `ios` 目录复制到 Mac，在 Xcode 15 或更新版本打开 `ClashNodeLab.xcodeproj`。
 2. 在 `ClashNodeLab` target 的 **Signing & Capabilities** 选择自己的 Team。如果 Bundle Identifier 已被占用，填一个自己可用的标识。
 3. 连接 iPhone，在 Xcode 的运行目标中选择它，点击 **Run**。如系统提示开启开发者模式，按 iPhone 上的提示操作。免费 Personal Team 的设备安装配置有效期为 7 天，到期可用 Xcode 重装。 [Apple 签名说明](https://developer.apple.com/help/account/basics/about-your-developer-account/)
