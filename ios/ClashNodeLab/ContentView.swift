@@ -6,10 +6,10 @@ private enum ScanDepth: Equatable, Sendable { case quick, standard, deep }
 @MainActor
 struct ContentView: View {
     private static let historyFile = URL.applicationSupportDirectory.appending(path: "probe-history.json")
+    private static let rollbackFile = URL.applicationSupportDirectory.appending(path: "route-rollback.json")
     @AppStorage("controllerPort") private var port = "9090"
     @AppStorage("deepLimit") private var deepLimit = 12
     @AppStorage("routedTests") private var routedTests = false
-    @AppStorage("routeRollback") private var rollbackData = Data()
     @State private var nodes: [Node] = []
     @State private var selected: Set<Node> = []
     @State private var sites = Set(ProbeTarget.sites)
@@ -30,12 +30,11 @@ struct ContentView: View {
     @State private var routeChoices: [SelectorChoice] = []
     @State private var chooseRoute = false
     @State private var notice: String?
+    @State private var previousRoute: RouteRollback?
 
     private var availableNodes: [Node] {
         nodes.filter { $0.region != .hongKong && (region == nil || $0.region == region) }
     }
-
-    private var previousRoute: RouteRollback? { try? JSONDecoder().decode(RouteRollback.self, from: rollbackData) }
 
     var body: some View {
         NavigationStack {
@@ -135,7 +134,13 @@ struct ContentView: View {
             }
         }
         .tint(Color(uiColor: .systemTeal))
-        .task { loadHistory() }
+        .task {
+            loadHistory()
+            if let data = try? Data(contentsOf: Self.rollbackFile) {
+                do { previousRoute = try JSONDecoder().decode(RouteRollback.self, from: data) }
+                catch { self.error = "无法读取上一次选线的撤回记录。" }
+            }
+        }
     }
 
     private var probeSetup: some View {
@@ -240,6 +245,10 @@ struct ContentView: View {
                                 nodeLabel(node)
                                 Text([item?.region, item?.ip, item?.note].compactMap { $0 }.joined(separator: " · "))
                                     .font(.caption).foregroundStyle(.secondary)
+                                if self.report?.id == report.id, item?.eligible == true {
+                                    Button("按此节点选线") { prepareRoute(node, in: report) }
+                                        .disabled(working != nil)
+                                }
                             }
                         }.navigationTitle("出口核验")
                     }
@@ -558,10 +567,7 @@ struct ContentView: View {
     }
 
     private func prepareRoute(_ node: Node, in result: ProbeReport) {
-        guard working == nil, previousRoute == nil else {
-            error = "请先撤回上次选线，再切换其他线路。"
-            return
-        }
+        guard working == nil else { return }
         guard Date().timeIntervalSince(result.startedAt) <= 900,
               result.exits?[node]?.eligible == true else {
             error = "请在当前网络重新核验出口后再选线。"
@@ -582,7 +588,6 @@ struct ContentView: View {
     }
 
     private func applyRoute(_ choice: SelectorChoice) {
-        guard previousRoute == nil else { return }
         performRouteOperation { api in
             let live = try await api.selector(choice.group)
             guard try await api.operatingMode() == choice.mode,
@@ -591,9 +596,18 @@ struct ContentView: View {
             }
             let rollback = RouteRollback(port: port, group: choice.group, original: choice.original,
                                          selected: choice.node.name, members: choice.members)
-            rollbackData = try JSONEncoder().encode(rollback)
-            try await api.select(rollback.selected, in: rollback.group)
-            guard try await api.selector(rollback.group).now == rollback.selected else { throw RoutedError.selectionChanged }
+            let prior = previousRoute
+            try saveRollback(rollback)
+            do {
+                try await api.select(rollback.selected, in: rollback.group)
+                guard try await api.selector(rollback.group).now == rollback.selected else { throw RoutedError.selectionChanged }
+            } catch {
+                if let after = try? await api.selector(rollback.group),
+                   rollback.matches(after, current: port), after.now == rollback.original {
+                    try saveRollback(prior)
+                }
+                throw error
+            }
             notice = "已切换 \(choice.group) → \(choice.node.name)"
         }
     }
@@ -607,9 +621,20 @@ struct ContentView: View {
                 try await api.select(rollback.original, in: rollback.group)
                 guard try await api.selector(rollback.group).now == rollback.original else { throw RoutedError.rollbackMismatch }
             }
-            rollbackData = Data()
+            try saveRollback(nil)
             notice = "已恢复 \(rollback.group) → \(rollback.original)"
         }
+    }
+
+    private func saveRollback(_ record: RouteRollback?) throws {
+        let path = Self.rollbackFile
+        if let record {
+            try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(record).write(to: path, options: .atomic)
+        } else if FileManager.default.fileExists(atPath: path.path) {
+            try FileManager.default.removeItem(at: path)
+        }
+        previousRoute = record
     }
 
     private func performRouteOperation(_ operation: @escaping @MainActor (ClashAPI) async throws -> Void) {
