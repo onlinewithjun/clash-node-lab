@@ -5,6 +5,8 @@ import {randomUUID} from 'node:crypto';
 import {once} from 'node:events';
 
 const connections = new Map();
+let scenario = '';
+let downloadRequests = 0;
 const controller = http.createServer((request, response) => {
   if (request.headers.authorization !== 'Bearer fixture-only') {
     response.writeHead(401).end(); return;
@@ -17,8 +19,12 @@ const controller = http.createServer((request, response) => {
 const proxy = http.createServer((_, response) => response.writeHead(405).end());
 proxy.on('connect', (request, client, head) => {
   const host = request.url?.split(':')[0];
-  if (!['www.cloudflare.com','speed.cloudflare.com'].includes(host)) {
+  if (!['www.cloudflare.com','speed.cloudflare.com','www.google.com'].includes(host)) {
     client.end('HTTP/1.1 403 Forbidden\r\n\r\n'); return;
+  }
+  if (host === 'speed.cloudflare.com') {
+    downloadRequests++;
+    if (scenario === 'broken-download') { client.end('HTTP/1.1 502 Bad Gateway\r\n\r\n'); return; }
   }
   const tunnel = net.connect(443, host);
   const id = randomUUID();
@@ -27,7 +33,7 @@ proxy.on('connect', (request, client, head) => {
   client.on('close', cleanup); tunnel.on('close', cleanup);
   tunnel.once('connect', () => {
     connections.set(id,{id,chains:['Fixture','CNL · 独立测速'],
-      metadata:{inboundName:'cnl-iphone-probe',inboundPort:'17890',sourceIP:'127.0.0.1',host}});
+      metadata:{inboundName:'cnl-iphone-probe',inboundPort:'17890',sourceIP:'127.0.0.1',sourcePort:String(client.remotePort),host}});
     client.write('HTTP/1.1 200 Connection established\r\n\r\n');
     if (head.length) tunnel.write(head);
     client.pipe(tunnel);
@@ -37,8 +43,14 @@ proxy.on('connect', (request, client, head) => {
 controller.listen(0,'127.0.0.1');
 proxy.listen(17890,'127.0.0.1');
 await Promise.all([once(controller,'listening'),once(proxy,'listening')]);
-const processTest = spawn(process.argv[2],[String(controller.address().port)],{stdio:'inherit'});
-const [code] = await once(processTest,'exit');
+for (scenario of ['download','broken-download','sites-only']) {
+  downloadRequests = 0;
+  const processTest = spawn(process.argv[2],[String(controller.address().port),scenario],{stdio:'inherit'});
+  const [code, signal] = await once(processTest,'exit');
+  if (code !== 0 || signal || (scenario === 'sites-only' && downloadRequests !== 0)) {
+    process.exitCode = code || 1;
+    break;
+  }
+}
 controller.close(); proxy.close();
-process.exitCode = code || 0;
 
