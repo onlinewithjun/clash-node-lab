@@ -29,6 +29,22 @@ struct CoreCheck {
         let restored = try JSONDecoder().decode(ProbeReport.self, from: JSONEncoder().encode(report))
         precondition(restored.finalists == report.finalists)
         precondition(restored.exits == nil && restored.fixedRoute == nil)
+        precondition(ProbeReport.screeningDelay([1600, 500], deep: false) == 500)
+        precondition(ProbeReport.screeningDelay([1600, 500], deep: true) == 1050)
+        precondition(ProbeReport.screeningDelay([], deep: false) == nil)
+        let normalRules = try JSONDecoder().decode(RuleDestinations.self,
+            from: Data(#"{"rules":[{"type":"Match","proxy":"DIRECT"}]}"#.utf8))
+        precondition(normalRules.verifiableRoots == ["DIRECT"])
+        let nestedRules = try JSONDecoder().decode(RuleDestinations.self,
+            from: Data(#"{"rules":[{"type":"SubRules","proxy":"normal-web"},{"type":"Match","proxy":"DIRECT"}]}"#.utf8))
+        precondition(nestedRules.verifiableRoots == nil)
+        let network = UUID()
+        let time = Date(timeIntervalSince1970: 1000)
+        let evidence = ProbeSelectionEvidence(startedAt: time, network: network, port: "9090")
+        precondition(evidence.isCurrent(network: network, port: "9090", now: time.addingTimeInterval(900)))
+        precondition(!evidence.isCurrent(network: network, port: "9090", now: time.addingTimeInterval(901)))
+        precondition(!evidence.isCurrent(network: UUID(), port: "9090", now: time))
+        precondition(!evidence.isCurrent(network: network, port: "9091", now: time))
 
         let japan = Node(name: "日本 · 1", type: "demo")
         let taiwan = Node(name: "TW02", type: "demo")
@@ -40,8 +56,12 @@ struct CoreCheck {
             ranking[1].node: ExitObservation(region: "JP", ip: nil, routeConfirmed: true, note: nil)
         ]
         report.results[.download] = [
-            Measurement(node: ranking[0].node, mbps: 100), Measurement(node: ranking[1].node, mbps: 50)
+            Measurement(node: ranking[0].node, mbps: 100, routeConfirmed: true),
+            Measurement(node: ranking[1].node, mbps: 50, routeConfirmed: true)
         ]
+        let unchecked = Measurement(node: ranking[1].node, delay: 1, routeConfirmed: false)
+        precondition(!report.canRank(unchecked, for: .google))
+        precondition(report.canRank(unchecked, for: .health))
         precondition(report.ranking(for: .download).first?.mbps == 50)
         precondition(report.overall.map(\.node) == [ranking[1].node])
         let rollback = RouteRollback(port: "9090", group: "Group", original: "A", selected: "B", members: ["A", "B"])
