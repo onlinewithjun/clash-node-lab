@@ -5,6 +5,8 @@ private enum ScanDepth: Equatable, Sendable { case quick, standard, deep }
 
 @MainActor
 struct ContentView: View {
+    @Environment(\.scenePhase) private var scenePhase
+    @StateObject private var transport = TransportRevision()
     private static let historyFile = URL.applicationSupportDirectory.appending(path: "probe-history.json")
     private static let rollbackFile = URL.applicationSupportDirectory.appending(path: "route-rollback.json")
     @AppStorage("controllerPort") private var port = "9090"
@@ -31,6 +33,7 @@ struct ContentView: View {
     @State private var chooseRoute = false
     @State private var notice: String?
     @State private var previousRoute: RouteRollback?
+    @State private var reportEvidence: ProbeSelectionEvidence?
 
     private var availableNodes: [Node] {
         nodes.filter { $0.region != .hongKong && (region == nil || $0.region == region) }
@@ -55,7 +58,7 @@ struct ContentView: View {
                             Picker("复测节点上限", selection: $deepLimit) {
                                 ForEach([4, 8, 12, 20, 30], id: \.self) { Text("\($0) 个").tag($0) }
                             }
-                            .disabled(sites.isEmpty)
+                            .disabled(sites.isEmpty && !routedTests)
                         }
                         .disabled(working != nil)
                     }
@@ -140,6 +143,9 @@ struct ContentView: View {
                 do { previousRoute = try JSONDecoder().decode(RouteRollback.self, from: data) }
                 catch { self.error = "无法读取上一次选线的撤回记录。" }
             }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { transport.invalidate() }
         }
     }
 
@@ -257,9 +263,9 @@ struct ContentView: View {
         }
         ForEach([ProbeTarget.health] + report.sites + (report.fixedRoute == true ? [.download] : [])) { target in
             let ranked = report.ranking(for: target)
-            let leaders = Array(ranked.filter { ($0.delay != nil || $0.mbps != nil) && report.canRank($0.node, for: target) }.prefix(3))
-            let expected = target == .health ? report.candidateCount
-                : min(report.finalists.count, report.routedNodeLimit ?? report.finalists.count)
+            let leaders = Array(ranked.filter { ($0.delay != nil || $0.mbps != nil) && report.canRank($0, for: target) }.prefix(3))
+            let expected = target == .health ? report.candidateCount : target == .download
+                ? min(report.finalists.count, report.routedNodeLimit ?? report.finalists.count) : report.finalists.count
             Section {
                 if ranked.isEmpty {
                     Text("暂无结果").foregroundStyle(.secondary)
@@ -349,6 +355,9 @@ struct ContentView: View {
                 if let status = result.status {
                     Text(status).font(.caption).foregroundStyle(.secondary)
                 }
+                if result.routeConfirmed == false, result.delay != nil || result.mbps != nil || result.status != nil {
+                    Text("链路未核验").font(.caption).foregroundStyle(.secondary)
+                }
             }
             Spacer(minLength: 8)
             if let delay = result.delay {
@@ -407,8 +416,14 @@ struct ContentView: View {
         let enabledSites = ProbeTarget.sites.filter { sites.contains($0) }
         let useDemo = demo
         let useRouted = routedTests && !useDemo
+        let evidence = transport.current.map { ProbeSelectionEvidence(startedAt: .now, network: $0, port: port) }
+        if useRouted, evidence == nil {
+            error = "当前网络不可用，请确认 Clash Mi 已连接。"
+            return
+        }
         let limit = depth == .quick ? min(8, deepLimit) : deepLimit
         report = ProbeReport(candidateCount: candidates.count, deepLimit: limit, sites: enabledSites, demo: useDemo)
+        reportEvidence = useRouted ? evidence : nil
         report?.fixedRoute = useRouted
         if useRouted { report?.routedNodeLimit = depth == .quick ? 2 : RoutedProbe.maximumDownloads }
         phase = .health
@@ -435,8 +450,10 @@ struct ContentView: View {
                                 lastError = error
                             }
                         }
-                        if values.isEmpty { throw lastError ?? ClashError.noDelay }
-                        return values.sorted()[values.count / 2]
+                        guard let delay = ProbeReport.screeningDelay(values, deep: depth == .deep) else {
+                            throw lastError ?? ClashError.noDelay
+                        }
+                        return delay
                     }
                 } else {
                     let sample = Dictionary(uniqueKeysWithValues: zip(nodes, [74, 98, 81, 162]))
@@ -448,9 +465,9 @@ struct ContentView: View {
                 }
                 await measure(candidates, target: .health, probe: probe)
                 let finalists = report?.finalists ?? []
-                if useRouted, let api, !finalists.isEmpty, !Task.isCancelled {
-                    let routed = Array(finalists.prefix(report?.routedNodeLimit ?? 0))
-                    await measureRouted(routed, sites: enabledSites, api: api)
+                if useRouted, let api, let evidence, !finalists.isEmpty, !Task.isCancelled {
+                    await measureRouted(finalists, sites: enabledSites, downloadLimit: report?.routedNodeLimit ?? 0,
+                                        evidence: evidence, api: api)
                 } else if !useRouted {
                     for site in enabledSites where !finalists.isEmpty {
                         if Task.isCancelled { break }
@@ -473,7 +490,8 @@ struct ContentView: View {
         }
     }
 
-    private func measureRouted(_ candidates: [Node], sites: [ProbeTarget], api: ClashAPI) async {
+    private func measureRouted(_ candidates: [Node], sites: [ProbeTarget], downloadLimit: Int,
+                               evidence: ProbeSelectionEvidence, api: ClashAPI) async {
         phase = .download
         phaseTotal = candidates.count
         routedCompleted = 0
@@ -496,6 +514,7 @@ struct ContentView: View {
         let names = Dictionary(grouping: nodes, by: \.name)
         let deadline = ContinuousClock.now.advanced(by: .seconds(240))
         var lastSelection = initial.now
+        var downloads = 0
         for node in candidates {
             if Task.isCancelled { break }
             if ContinuousClock.now >= deadline {
@@ -503,6 +522,7 @@ struct ContentView: View {
                 break
             }
             do {
+                guard evidence.isCurrent(network: transport.current, port: port) else { throw RoutedError.evidenceExpired }
                 guard names[node.name]?.count == 1, initial.all?.contains(node.name) == true else {
                     throw RoutedError.unknownNode
                 }
@@ -511,6 +531,7 @@ struct ContentView: View {
                     throw RoutedError.selectionChanged
                 }
                 if current.now != node.name {
+                    guard try await api.isDedicated(RoutedProbe.group) else { throw RoutedError.groupUsedByRules }
                     lastSelection = node.name
                     do {
                         try await api.select(node.name, in: RoutedProbe.group)
@@ -523,21 +544,28 @@ struct ContentView: View {
                         throw RoutedError.selectionChanged
                     }
                 }
-                let row = try await prober.measure(node, sites: sites)
+                let row = try await prober.measure(node, sites: sites, includeDownload: downloads < downloadLimit)
+                guard evidence.isCurrent(network: transport.current, port: port) else { throw RoutedError.evidenceExpired }
                 recordExit(row.exit, for: node)
                 for (target, measurement) in row.sites { report?.results[target, default: []].append(measurement) }
-                report?.results[.download, default: []].append(row.download)
+                if let download = row.download { report?.results[.download, default: []].append(download) }
+                if row.downloadAttempted { downloads += 1 }
             } catch is CancellationError {
                 break
             } catch RoutedError.selectionChanged {
                 error = RoutedError.selectionChanged.localizedDescription
+                break
+            } catch RoutedError.groupUsedByRules {
+                error = RoutedError.groupUsedByRules.localizedDescription
+                break
+            } catch RoutedError.evidenceExpired {
+                error = RoutedError.evidenceExpired.localizedDescription
                 break
             } catch {
                 if Task.isCancelled { break }
                 let failure = error.localizedDescription
                 let observed = ExitObservation(region: nil, ip: nil, routeConfirmed: false, note: failure)
                 recordExit(observed, for: node)
-                report?.results[.download, default: []].append(Measurement(node: node, failure: failure))
             }
             routedCompleted += 1
         }
@@ -548,7 +576,8 @@ struct ContentView: View {
                 do {
                     let live = try await api.selector(RoutedProbe.group)
                     if live.now == original { return true }
-                    guard live.isSelector, live.all == initial.all, live.now == expected else { return false }
+                    guard live.isSelector, live.all == initial.all, live.now == expected,
+                          try await api.isDedicated(RoutedProbe.group) else { return false }
                     try await api.select(original, in: RoutedProbe.group)
                     return try await api.selector(RoutedProbe.group).now == original
                 } catch { return false }
@@ -568,9 +597,9 @@ struct ContentView: View {
 
     private func prepareRoute(_ node: Node, in result: ProbeReport) {
         guard working == nil else { return }
-        guard Date().timeIntervalSince(result.startedAt) <= 900,
-              result.exits?[node]?.eligible == true else {
-            error = "请在当前网络重新核验出口后再选线。"
+        guard report?.id == result.id, let evidence = reportEvidence,
+              evidence.isCurrent(network: transport.current, port: port), result.exits?[node]?.eligible == true else {
+            error = RoutedError.evidenceExpired.localizedDescription
             return
         }
         performRouteOperation { api in
@@ -580,7 +609,8 @@ struct ContentView: View {
                       (mode == "global" && group == "GLOBAL") || (mode == "rule" && group != "GLOBAL"),
                       let original = value.now, original != node.name,
                       value.all?.contains(node.name) == true else { return nil }
-                return SelectorChoice(node: node, group: group, original: original, members: (value.all ?? []).sorted(), mode: mode)
+                return SelectorChoice(node: node, group: group, original: original,
+                                      members: (value.all ?? []).sorted(), mode: mode, evidence: evidence)
             }.sorted { $0.group.localizedStandardCompare($1.group) == .orderedAscending }
             if routeChoices.isEmpty { error = "当前模式下没有包含该节点的可切换策略组。" }
             else { chooseRoute = true }
@@ -589,6 +619,9 @@ struct ContentView: View {
 
     private func applyRoute(_ choice: SelectorChoice) {
         performRouteOperation { api in
+            guard choice.evidence.isCurrent(network: transport.current, port: port) else { throw RoutedError.evidenceExpired }
+            let recent = try await api.delay(for: choice.node, target: ProbeTarget.health.url)
+            guard recent <= ProbeReport.maxScreeningDelay else { throw ClashError.noDelay }
             let live = try await api.selector(choice.group)
             guard try await api.operatingMode() == choice.mode,
                   live.isSelector, live.now == choice.original, (live.all ?? []).sorted() == choice.members else {
@@ -597,6 +630,7 @@ struct ContentView: View {
             let rollback = RouteRollback(port: port, group: choice.group, original: choice.original,
                                          selected: choice.node.name, members: choice.members)
             let prior = previousRoute
+            guard choice.evidence.isCurrent(network: transport.current, port: port) else { throw RoutedError.evidenceExpired }
             try saveRollback(rollback)
             do {
                 try await api.select(rollback.selected, in: rollback.group)
@@ -685,6 +719,7 @@ private struct SelectorChoice: Identifiable {
     let original: String
     let members: [String]
     let mode: String
+    let evidence: ProbeSelectionEvidence
     var id: String { group }
 }
 

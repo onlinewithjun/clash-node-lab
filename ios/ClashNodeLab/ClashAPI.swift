@@ -52,6 +52,7 @@ struct Measurement: Identifiable, Codable, Sendable {
     var failure: String? = nil
     var mbps: Double? = nil
     var status: String? = nil
+    var routeConfirmed: Bool? = nil
 
     var id: Node { node }
 
@@ -98,6 +99,15 @@ enum ProbeTarget: String, CaseIterable, Identifiable, Codable, Sendable {
 
 struct ProbeReport: Identifiable, Codable, Sendable {
     static let maxScreeningDelay = 1_500
+
+    static func screeningDelay(_ values: [Int], deep: Bool) -> Int? {
+        if !deep { return values.min() }
+        let ordered = values.sorted()
+        guard !ordered.isEmpty else { return nil }
+        let middle = ordered.count / 2
+        return ordered.count.isMultiple(of: 2)
+            ? (ordered[middle - 1] + ordered[middle] + 1) / 2 : ordered[middle]
+    }
     var id = UUID()
     var startedAt = Date()
     let candidateCount: Int
@@ -120,19 +130,20 @@ struct ProbeReport: Identifiable, Codable, Sendable {
     func ranking(for target: ProbeTarget) -> [Measurement] {
         let rows = results[target, default: []]
         guard target != .health, fixedRoute == true else { return Measurement.ranked(rows) }
-        return Measurement.ranked(rows.filter { exits?[$0.node]?.eligible == true })
-            + rows.filter { exits?[$0.node]?.eligible != true }
+        return Measurement.ranked(rows.filter { canRank($0, for: target) })
+            + rows.filter { !canRank($0, for: target) }
     }
 
-    func canRank(_ node: Node, for target: ProbeTarget) -> Bool {
-        target == .health || fixedRoute != true || exits?[node]?.eligible == true
+    func canRank(_ measurement: Measurement, for target: ProbeTarget) -> Bool {
+        target == .health || fixedRoute != true
+            || (measurement.routeConfirmed == true && exits?[measurement.node]?.eligible == true)
     }
 
     var overall: [OverallStanding] {
         guard fixedRoute == true else { return [] }
         let eligible = finalists.filter { exits?[$0]?.eligible == true }
         let weightedRanks = (sites + [.download]).map { target in
-            ranking(for: target).filter { ($0.delay != nil || $0.mbps != nil) && canRank($0.node, for: target) }.map(\.node)
+            ranking(for: target).filter { ($0.delay != nil || $0.mbps != nil) && canRank($0, for: target) }.map(\.node)
         }
         return eligible.compactMap { node in
             let scores = weightedRanks.compactMap { $0.firstIndex(of: node).map { 1 / (1 + Double($0)) } }
@@ -143,6 +154,17 @@ struct ProbeReport: Identifiable, Codable, Sendable {
             if lhs.score != rhs.score { return lhs.score > rhs.score }
             return lhs.node.name.localizedStandardCompare(rhs.node.name) == .orderedAscending
         }
+    }
+}
+
+struct ProbeSelectionEvidence: Sendable {
+    let startedAt: Date
+    let network: UUID
+    let port: String
+
+    func isCurrent(network: UUID?, port: String, now: Date = .now) -> Bool {
+        let age = now.timeIntervalSince(startedAt)
+        return self.network == network && self.port == port && (0...900).contains(age)
     }
 }
 
@@ -187,6 +209,7 @@ struct RouteConnection: Decodable, Sendable {
         let inboundName: String?
         let inboundPort: String?
         let sourceIP: String?
+        let sourcePort: String?
         let host: String?
     }
 
@@ -201,9 +224,20 @@ private struct ModeResponse: Decodable { let mode: String }
 
 private struct SelectorInventory: Decodable { let proxies: [String: SelectorState] }
 
-private struct RuleDestinations: Decodable {
-    struct Rule: Decodable { let proxy: String }
+struct RuleDestinations: Decodable {
+    struct Rule: Decodable {
+        let type: String
+        let proxy: String
+    }
     let rules: [Rule]
+
+    var verifiableRoots: [String]? {
+        guard !rules.contains(where: {
+            let type = $0.type.lowercased().filter(\.isLetter)
+            return type == "subrules" || type == "subrule"
+        }) else { return nil }
+        return rules.map(\.proxy)
+    }
 }
 
 enum ProbeBatch {
@@ -348,7 +382,8 @@ struct ClashAPI: Sendable {
             routes = [active]
         case "rule":
             let rules: RuleDestinations = try await get(["rules"])
-            routes = rules.rules.map(\.proxy)
+            guard let roots = rules.verifiableRoots else { return false }
+            routes = roots
         case "direct": routes = []
         default: return false
         }
