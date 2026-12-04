@@ -3,7 +3,7 @@ import Foundation
 import FoundationNetworking
 #endif
 
-struct Node: Identifiable, Hashable, Sendable {
+struct Node: Identifiable, Hashable, Codable, Sendable {
     let name: String
     let type: String
     var provider: String? = nil
@@ -11,7 +11,7 @@ struct Node: Identifiable, Hashable, Sendable {
     var id: Self { self }
 }
 
-struct Measurement: Identifiable, Sendable {
+struct Measurement: Identifiable, Codable, Sendable {
     let node: Node
     var delay: Int? = nil
     var failure: String? = nil
@@ -24,6 +24,95 @@ struct Measurement: Identifiable, Sendable {
             let order = $0.node.name.localizedStandardCompare($1.node.name)
             if order != .orderedSame { return order == .orderedAscending }
             return ($0.node.provider ?? "") < ($1.node.provider ?? "")
+        }
+    }
+}
+
+enum ProbeTarget: String, CaseIterable, Identifiable, Codable, Sendable {
+    case health, chatGPT, codex, antigravity, google
+
+    static let sites = allCases.filter { $0 != .health }
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .health: "通用探测"
+        case .chatGPT: "ChatGPT"
+        case .codex: "Codex"
+        case .antigravity: "Antigravity"
+        case .google: "Google"
+        }
+    }
+
+    var url: URL {
+        let address = switch self {
+        case .health: "https://www.gstatic.com/generate_204"
+        case .chatGPT: "https://chatgpt.com/"
+        case .codex: "https://chatgpt.com/backend-api/codex/responses"
+        case .antigravity: "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist"
+        case .google: "https://www.google.com/"
+        }
+        return URL(string: address)!
+    }
+}
+
+struct ProbeReport: Identifiable, Codable, Sendable {
+    static let maxScreeningDelay = 1_500
+    var id = UUID()
+    var startedAt = Date()
+    let candidateCount: Int
+    let deepLimit: Int
+    let sites: [ProbeTarget]
+    let demo: Bool
+    var stopped = false
+    var results: [ProbeTarget: [Measurement]] = [:]
+
+    var completedCount: Int { results.values.reduce(0) { $0 + $1.count } }
+
+    var finalists: [Node] {
+        let screened = Measurement.ranked(results[.health, default: []])
+        return screened.lazy.filter { ($0.delay ?? Int.max) <= Self.maxScreeningDelay }.prefix(deepLimit).map(\.node)
+    }
+
+    func ranking(for target: ProbeTarget) -> [Measurement] {
+        Measurement.ranked(results[target, default: []])
+    }
+}
+
+enum ProbeBatch {
+    @MainActor
+    static func measure(
+        _ nodes: [Node], target: ProbeTarget,
+        probe: @escaping @Sendable (Node, ProbeTarget) async throws -> Int,
+        receive: (Measurement) -> Void
+    ) async {
+        await withTaskGroup(of: Measurement?.self) { group in
+            var pending = nodes.makeIterator()
+            for _ in 0..<min(4, nodes.count) {
+                guard let node = pending.next() else { break }
+                enqueue(node, target: target, probe: probe, in: &group)
+            }
+            while let result = await group.next() {
+                if let result { receive(result) }
+                if !Task.isCancelled, let node = pending.next() {
+                    enqueue(node, target: target, probe: probe, in: &group)
+                }
+            }
+        }
+    }
+
+    private static func enqueue(
+        _ node: Node, target: ProbeTarget,
+        probe: @escaping @Sendable (Node, ProbeTarget) async throws -> Int,
+        in group: inout TaskGroup<Measurement?>
+    ) {
+        group.addTaskUnlessCancelled {
+            do {
+                return Measurement(node: node, delay: try await probe(node, target))
+            } catch {
+                guard !Task.isCancelled else { return nil }
+                return Measurement(node: node, failure: error.localizedDescription)
+            }
         }
     }
 }

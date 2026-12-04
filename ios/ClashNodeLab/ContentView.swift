@@ -1,54 +1,54 @@
 import SwiftUI
 
-private enum Target: String, CaseIterable, Identifiable {
-    case quick = "通用探测"
-    case google = "Google 首页"
-    case chatGPT = "ChatGPT 首页"
-
-    var id: Self { self }
-
-    var url: URL {
-        switch self {
-        case .quick: URL(string: "https://www.gstatic.com/generate_204")!
-        case .google: URL(string: "https://www.google.com/")!
-        case .chatGPT: URL(string: "https://chatgpt.com/")!
-        }
-    }
-}
-
 @MainActor
 struct ContentView: View {
-    private static let limit = 12
+    private static let historyFile = URL.applicationSupportDirectory.appending(path: "probe-history.json")
     @AppStorage("controllerPort") private var port = "9090"
-    @State private var target: Target = .quick
+    @AppStorage("deepLimit") private var deepLimit = 12
     @State private var nodes: [Node] = []
     @State private var selected: Set<Node> = []
-    @State private var measurements: [Measurement] = []
-    @State private var measuredTarget: Target = .quick
+    @State private var sites = Set(ProbeTarget.sites)
+    @State private var report: ProbeReport?
+    @State private var history: [ProbeReport] = []
+    @State private var phase: ProbeTarget = .health
+    @State private var phaseTotal = 0
     @State private var filter = ""
     @State private var error: String?
     @State private var working: Task<Void, Never>?
     @State private var loadingNodes = false
     @State private var shownSettings = false
     @State private var demo = false
-    @State private var total = 0
 
     var body: some View {
         NavigationStack {
             List {
                 Section {
                     connection
-                    Picker("测试网址", selection: $target) {
-                        ForEach(Target.allCases) { Text($0.rawValue).tag($0) }
+                    if !nodes.isEmpty {
+                        DisclosureGroup("站点复测（\(sites.count) 项）") {
+                            ForEach(ProbeTarget.sites) { site in
+                                Toggle(site.title, isOn: Binding(
+                                    get: { sites.contains(site) },
+                                    set: { enabled in
+                                        if enabled { sites.insert(site) }
+                                        else { sites.remove(site) }
+                                    }
+                                ))
+                            }
+                            Picker("复测节点上限", selection: $deepLimit) {
+                                ForEach([4, 8, 12, 20, 30], id: \.self) { Text("\($0) 个").tag($0) }
+                            }
+                            .disabled(sites.isEmpty)
+                        }
+                        .disabled(working != nil)
                     }
-                    .disabled(working != nil)
                     testAction
                     if let error { Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.red) }
                 } footer: {
-                    Text("结果是指定网址的探测延迟。首页探测无法确认登录或使用体验。")
+                    Text("先扫描候选的通用延迟，再复测通过初筛的前 K 个节点。站点结果为端点探测延迟。")
                 }
 
-                if total > 0 { results }
+                if let report { reportSummary(report) }
 
                 if nodes.isEmpty && working == nil {
                     Section {
@@ -67,6 +67,28 @@ struct ContentView: View {
                     Button { shownSettings = true } label: { Image(systemName: "gearshape").accessibilityLabel("连接设置") }
                         .disabled(working != nil)
                 }
+                ToolbarItem(placement: .topBarLeading) {
+                    NavigationLink {
+                        List {
+                            if history.isEmpty { Text("暂无测速记录").foregroundStyle(.secondary) }
+                            ForEach(history) { item in
+                                NavigationLink {
+                                    List { reportSummary(item) }
+                                        .navigationTitle("批次结果")
+                                } label: {
+                                    VStack(alignment: .leading) {
+                                        Text(item.startedAt.formatted(date: .abbreviated, time: .shortened))
+                                        Text("\(item.candidateCount) 个候选 · \(item.completedCount) 项已测\(item.stopped ? " · 已停止" : "")")
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                        }
+                        .navigationTitle("测速历史")
+                    } label: {
+                        Image(systemName: "clock.arrow.circlepath").accessibilityLabel("测速历史")
+                    }
+                }
             }
             .sheet(isPresented: $shownSettings) {
                 ConnectionSettings(port: port, secret: SecretStore.load()) { newPort in
@@ -76,6 +98,7 @@ struct ContentView: View {
             }
         }
         .tint(Color(uiColor: .systemTeal))
+        .task { loadHistory() }
     }
 
     private var connection: some View {
@@ -100,44 +123,55 @@ struct ContentView: View {
     @ViewBuilder private var testAction: some View {
         if working != nil && !loadingNodes {
             HStack {
-                ProgressView(value: Double(measurements.count), total: Double(total))
+                ProgressView(value: Double(report?.results[phase]?.count ?? 0), total: Double(max(phaseTotal, 1))) {
+                    Text(phase == .health ? "通用初筛" : "\(phase.title) 复测")
+                }
                     .accessibilityLabel("测速进度")
                 Button("停止") { working?.cancel() }.buttonStyle(.borderless)
                     .frame(minHeight: 44)
             }
         } else {
             Button {
-                runTest()
+                runTest(nodes)
             } label: {
-                Label("测速（\(selected.count) 个节点）", systemImage: "gauge.with.dots.needle.67percent")
+                Label("全量测速（\(nodes.count) 个）", systemImage: "gauge.with.dots.needle.67percent")
                     .frame(maxWidth: .infinity, minHeight: 44)
             }
             .buttonStyle(.borderedProminent)
-            .disabled(selected.isEmpty || working != nil)
+            .disabled(nodes.isEmpty || working != nil)
+            if !selected.isEmpty {
+                Button("测速已选节点（\(selected.count) 个）") {
+                    runTest(nodes.filter { selected.contains($0) })
+                }
+                .disabled(working != nil)
+            }
         }
     }
 
-    private var results: some View {
-        let ranked = Measurement.ranked(measurements)
-        let leaders = Array(ranked.filter { $0.delay != nil }.prefix(3))
-        return Section {
-            if ranked.isEmpty {
-                Text(working == nil ? "没有已完成的结果" : "等待首个结果…").foregroundStyle(.secondary)
-            } else if leaders.isEmpty && working == nil {
-                Text("没有可排序的延迟").foregroundStyle(.secondary)
-            }
-            ForEach(Array(leaders.enumerated()), id: \.element.id) { pair in
-                resultRow(pair.element, rank: pair.offset + 1)
-            }
-            if !ranked.isEmpty {
-                NavigationLink("全部结果 · \(ranked.count)/\(total)") {
-                    List(ranked) { resultRow($0) }
-                        .navigationTitle(measuredTarget.rawValue)
-                        .navigationBarTitleDisplayMode(.inline)
+    @ViewBuilder private func reportSummary(_ report: ProbeReport) -> some View {
+        ForEach([ProbeTarget.health] + report.sites) { target in
+            let ranked = report.ranking(for: target)
+            let leaders = Array(ranked.filter { $0.delay != nil }.prefix(3))
+            let expected = target == .health ? report.candidateCount : report.finalists.count
+            Section {
+                if ranked.isEmpty {
+                    Text("暂无结果").foregroundStyle(.secondary)
+                } else if leaders.isEmpty {
+                    Text("没有可排序的延迟").foregroundStyle(.secondary)
                 }
+                ForEach(Array(leaders.enumerated()), id: \.element.id) { pair in
+                    resultRow(pair.element, rank: pair.offset + 1)
+                }
+                if !ranked.isEmpty {
+                    NavigationLink("全部结果 · \(ranked.count)/\(expected)") {
+                        List(ranked) { resultRow($0) }
+                            .navigationTitle(target.title)
+                            .navigationBarTitleDisplayMode(.inline)
+                    }
+                }
+            } header: {
+                Text("\(target.title) · 延迟前三\(report.demo ? "（演示）" : "")")
             }
-        } header: {
-            Text("\(measuredTarget.rawValue) · 延迟前三\(demo ? "（演示）" : "")")
         }
     }
 
@@ -146,6 +180,10 @@ struct ContentView: View {
             ($0.provider?.localizedStandardContains(filter) ?? false) }
         return Section {
             TextField("搜索节点或代理集", text: $filter)
+            if !visible.isEmpty {
+                Button("选中当前列表（\(visible.count) 个）") { selected.formUnion(visible) }
+                    .disabled(working != nil || visible.allSatisfy { selected.contains($0) })
+            }
             if visible.isEmpty { Text("没有匹配的节点").foregroundStyle(.secondary) }
             ForEach(visible) { node in
                 Button {
@@ -164,11 +202,11 @@ struct ContentView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityAddTraits(selected.contains(node) ? .isSelected : [])
-                .disabled(working != nil || (!selected.contains(node) && selected.count >= Self.limit))
+                .disabled(working != nil)
             }
         } header: {
             HStack {
-                Text("候选节点 · \(selected.count)/\(Self.limit)")
+                Text("已选 \(selected.count)/\(nodes.count) 个节点")
                 Spacer()
                 Button("清空") { selected.removeAll() }.disabled(working != nil || selected.isEmpty)
             }
@@ -213,8 +251,7 @@ struct ContentView: View {
             Node(name: $0, type: "演示")
         }
         selected = Set(nodes)
-        total = 0
-        measurements = []
+        report = nil
     }
 
     private func readNodes() {
@@ -223,8 +260,7 @@ struct ContentView: View {
         error = nil
         let previous = demo ? Set<Node>() : selected
         demo = false
-        total = 0
-        measurements = []
+        report = nil
         nodes = []
         selected = []
         filter = ""
@@ -234,8 +270,7 @@ struct ContentView: View {
                 let api = try ClashAPI(port: port, secret: SecretStore.load())
                 let fresh = try await api.nodes()
                 nodes = fresh
-                let retained = previous.intersection(fresh)
-                selected = retained.isEmpty ? Set(fresh.prefix(8)) : retained
+                selected = previous.intersection(fresh)
                 if fresh.isEmpty { error = "没有可测速的节点。请确认 Clash Mi 已载入订阅。" }
             } catch {
                 self.error = error.localizedDescription
@@ -243,48 +278,82 @@ struct ContentView: View {
         }
     }
 
-    private func runTest() {
-        guard working == nil, !selected.isEmpty else { return }
-        let candidates = nodes.filter { selected.contains($0) }
-        let url = target.url
+    private func runTest(_ candidates: [Node]) {
+        guard working == nil, !candidates.isEmpty else { return }
+        let enabledSites = ProbeTarget.sites.filter { sites.contains($0) }
         let useDemo = demo
-        measuredTarget = target
-        measurements = []
-        total = candidates.count
+        report = ProbeReport(candidateCount: candidates.count, deepLimit: deepLimit, sites: enabledSites, demo: useDemo)
+        phase = .health
+        phaseTotal = candidates.count
         error = nil
         working = Task {
             defer { working = nil }
             do {
-                let api: ClashAPI? = try (useDemo ? nil : ClashAPI(port: port, secret: SecretStore.load()))
-                if let api {
-                    try await withThrowingTaskGroup(of: Measurement.self) { group in
-                        for start in stride(from: 0, to: candidates.count, by: 4) {
-                            try Task.checkCancellation()
-                            for node in candidates[start..<min(start + 4, candidates.count)] {
-                                group.addTask {
-                                    do {
-                                        return Measurement(node: node, delay: try await api.delay(for: node, target: url))
-                                    } catch {
-                                        try Task.checkCancellation()
-                                        return Measurement(node: node, failure: error.localizedDescription)
-                                    }
-                                }
-                            }
-                            while let measurement = try await group.next() { measurements.append(measurement) }
-                        }
+                let probe: @Sendable (Node, ProbeTarget) async throws -> Int
+                if useDemo {
+                    let sample = Dictionary(uniqueKeysWithValues: zip(nodes, [74, 98, 81, 162]))
+                    probe = { node, target in
+                        try await Task.sleep(for: .milliseconds(140))
+                        let base = sample[node, default: 100]
+                        return target == .health ? base : base + 25 + (ProbeTarget.sites.firstIndex(of: target) ?? 0) * 11
                     }
                 } else {
-                    for (index, node) in candidates.enumerated() {
-                        try await Task.sleep(for: .milliseconds(140))
-                        measurements.append(Measurement(node: node, delay: [74, 98, 81, 162][index]))
+                    let api = try ClashAPI(port: port, secret: SecretStore.load())
+                    probe = { node, target in
+                        let delay = try await api.delay(for: node, target: target.url)
+                        if target == .health, delay > ProbeReport.maxScreeningDelay {
+                            return try await api.delay(for: node, target: target.url)
+                        }
+                        return delay
                     }
                 }
-                if measurements.allSatisfy({ $0.delay == nil }) { error = "本轮没有有效结果。可查看各节点的错误信息。" }
-            } catch is CancellationError {
-                error = "已停止，保留完成的结果。"
+                await measure(candidates, target: .health, probe: probe)
+                let finalists = report?.finalists ?? []
+                for site in enabledSites where !finalists.isEmpty {
+                    if Task.isCancelled { break }
+                    await measure(finalists, target: site, probe: probe)
+                }
+                if Task.isCancelled {
+                    report?.stopped = true
+                    error = "已停止，保留完成的结果。"
+                } else if finalists.isEmpty, !enabledSites.isEmpty {
+                    error = "没有节点通过初筛，可查看通用探测的全部结果。"
+                }
+                if let result = report, !result.demo, result.completedCount > 0 {
+                    saveToHistory(result)
+                }
             } catch {
                 self.error = error.localizedDescription
             }
+        }
+    }
+
+    private func measure(
+        _ candidates: [Node], target: ProbeTarget,
+        probe: @escaping @Sendable (Node, ProbeTarget) async throws -> Int
+    ) async {
+        phase = target
+        phaseTotal = candidates.count
+        await ProbeBatch.measure(candidates, target: target, probe: probe) { result in
+            report?.results[target, default: []].append(result)
+        }
+    }
+
+    private func loadHistory() {
+        guard let data = try? Data(contentsOf: Self.historyFile),
+              let batches = try? JSONDecoder().decode([ProbeReport].self, from: data) else { return }
+        history = Array(batches.prefix(6))
+    }
+
+    private func saveToHistory(_ result: ProbeReport) {
+        history = Array(([result] + history).prefix(6))
+        do {
+            let folder = Self.historyFile.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try JSONEncoder().encode(history).write(to: Self.historyFile, options: .atomic)
+        } catch {
+            let message = "测速历史未能保存到这台设备。"
+            self.error = self.error.map { "\($0) \(message)" } ?? message
         }
     }
 }
