@@ -4,12 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: macOS runner image
+        description: Runner image (Ubuntu runs only the Swift checks)
         type: choice
         default: macos-26
         options:
           - macos-26
           - macos-15
+          - ubuntu-24.04
 
 permissions:
   contents: read
@@ -23,12 +24,14 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Check URL encoding and ranking
+      - name: Check Swift sources and run probe self-checks
         run: |
+          swiftc -frontend -parse ios/ClashNodeLab/ContentView.swift
           swiftc ios/ClashNodeLab/ClashAPI.swift ios/Checks/CoreCheck.swift -o "$RUNNER_TEMP/clash-node-lab-check"
           "$RUNNER_TEMP/clash-node-lab-check"
 
       - name: Build for iPhone
+        if: runner.os == 'macOS'
         run: |
           xcodebuild -version
           xcodebuild -project ios/ClashNodeLab.xcodeproj -target ClashNodeLab \
@@ -37,6 +40,7 @@ jobs:
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= build
 
       - name: Package unsigned IPA
+        if: runner.os == 'macOS'
         run: |
           app="$RUNNER_TEMP/iphone-build/ClashNodeLab.app"
           plutil -lint "$app/Info.plist"
@@ -52,6 +56,7 @@ jobs:
           shasum -a 256 ClashNodeLab.ipa
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: runner.os == 'macOS'
         with:
           name: ClashNodeLab-iPhone-unsigned
           path: ${{ runner.temp }}/ipa/ClashNodeLab.ipa
