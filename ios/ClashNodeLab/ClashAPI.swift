@@ -267,7 +267,7 @@ enum ProbeBatch {
         probe: @escaping @Sendable (Node, ProbeTarget) async throws -> Int,
         in group: inout TaskGroup<Measurement?>
     ) {
-        group.addTaskUnlessCancelled {
+        _ = group.addTaskUnlessCancelled {
             do {
                 return Measurement(node: node, delay: try await probe(node, target))
             } catch {

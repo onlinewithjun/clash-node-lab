@@ -256,7 +256,7 @@ final class TransportRevision: ObservableObject, @unchecked Sendable {
     init() {
         monitor.pathUpdateHandler = { [weak self] path in
             guard let self else { return }
-            lock.withLock { id = path.status == .satisfied ? UUID() : nil }
+            self.lock.withLock { self.id = path.status == .satisfied ? UUID() : nil }
         }
         monitor.start(queue: DispatchQueue(label: "ClashNodeLab.transport"))
     }
