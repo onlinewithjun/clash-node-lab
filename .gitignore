@@ -4,6 +4,7 @@ __pycache__/
 .agent-handoff/
 /ClashNodeLab.exe
 /ios/artifacts/
+/sideloadlydaemon.log
 DerivedData/
 xcuserdata/
 *.ipa

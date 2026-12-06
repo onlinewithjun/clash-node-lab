@@ -31,3 +31,7 @@ Codex 和 Antigravity 使用匿名探测，分别检查 WebSocket 握手路径�
   如果客户端提示切换结果待核对，可传入 `-RollbackPath "$env:LOCALAPPDATA\ClashNodeLab\pending-rollback.json"`，先用 `-WhatIf` 检查。
 
 参考 [Clash Verge 扩展脚本](https://www.clashverge.dev/guide/script.html)、[Mihomo API](https://wiki.metacubex.one/en/api/) 和 [OpenAI 网络要求](https://help.openai.com/en/articles/9247338-network-recommendations-for-chatgpt-errors-on-web-and-apps)。
+
+## 许可证
+
+本项目采用 [MIT 许可证](LICENSE)。Clash Verge Rev、Clash Mi、Mihomo 等外部工具受各自的许可证约束。
