@@ -107,32 +107,7 @@ struct RoutedProbe: Sendable {
 
     private func probeSite(_ target: ProbeTarget, node: Node, session: URLSession) async -> Measurement {
         let host = target.url.host!
-        if target == .codex {
-            let delegate = WebSocketStatus()
-            let checked = await observed(node, host: host, meter: delegate) { _ in
-                try await codexHandshake(configuration: session.configuration, delegate: delegate)
-            }
-            if case .success(let socket) = checked.value {
-                if socket.opened {
-                    return Measurement(node: node, delay: socket.delay, status: "WebSocket 握手成功", routeConfirmed: checked.confirmed)
-                }
-                if let code = socket.response?.statusCode {
-                    if socket.response?.value(forHTTPHeaderField: "cf-mitigated")?.lowercased() == "challenge" {
-                        return Measurement(node: node, failure: "风控验证", routeConfirmed: checked.confirmed)
-                    }
-                    if [401, 405].contains(code) {
-                        return Measurement(node: node, delay: socket.delay, status: "需认证 · HTTP \(code)", routeConfirmed: checked.confirmed)
-                    }
-                    return Measurement(node: node, failure: "WebSocket 握手 · HTTP \(code)", routeConfirmed: checked.confirmed)
-                }
-            }
-        }
-        var request = URLRequest(url: target.url, timeoutInterval: 6)
-        if target == .antigravity {
-            request.httpMethod = "POST"
-            request.httpBody = Data("{}".utf8)
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        }
+        let request = URLRequest(url: target.url, timeoutInterval: 6)
         let started = Date()
         let checked = await observed(node, host: host) { meter in
             let (bytes, response) = try await session.bytes(for: request, delegate: meter)
@@ -146,37 +121,13 @@ struct RoutedProbe: Sendable {
                 || http.value(forHTTPHeaderField: "Location")?.contains("/sorry/") == true {
                 return Measurement(node: node, failure: "风控验证", routeConfirmed: checked.confirmed)
             }
-            if [ProbeTarget.codex, .antigravity].contains(target), [401, 405].contains(http.statusCode) {
-                return Measurement(node: node, delay: delay, status: "需认证 · HTTP \(http.statusCode)", routeConfirmed: checked.confirmed)
-            }
             if http.statusCode == 200 {
-                if target == .codex { return Measurement(node: node, status: "HTTP 200 · 未验证 WebSocket", routeConfirmed: checked.confirmed) }
                 return Measurement(node: node, delay: delay, status: "HTTP 200", routeConfirmed: checked.confirmed)
             }
             return Measurement(node: node, failure: "HTTP \(http.statusCode)", routeConfirmed: checked.confirmed)
         case .failure(let failure):
             return Measurement(node: node, failure: failure.localizedDescription, routeConfirmed: checked.confirmed)
         }
-    }
-
-    private func codexHandshake(configuration: URLSessionConfiguration, delegate: WebSocketStatus) async throws -> SocketObservation {
-        try Task.checkCancellation()
-        var address = URLComponents(url: ProbeTarget.codex.url, resolvingAgainstBaseURL: false)!
-        address.scheme = "wss"
-        let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
-        let task = session.webSocketTask(with: address.url!)
-        defer {
-            task.cancel(with: .goingAway, reason: nil)
-            session.invalidateAndCancel()
-        }
-        let started = Date()
-        task.resume()
-        for _ in 0..<120 {
-            if delegate.opened || task.state == .completed { break }
-            try await Task.sleep(for: .milliseconds(35))
-        }
-        return SocketObservation(opened: delegate.opened, response: task.response as? HTTPURLResponse,
-                                 delay: max(1, Int(Date().timeIntervalSince(started) * 1000)))
     }
 
     private func download(_ node: Node, session: URLSession) async -> Measurement {
@@ -268,24 +219,6 @@ final class TransportRevision: ObservableObject, @unchecked Sendable {
     func invalidate() { lock.withLock { if id != nil { id = UUID() } } }
 }
 
-private struct SocketObservation {
-    let opened: Bool
-    let response: HTTPURLResponse?
-    let delay: Int
-}
-
-private final class WebSocketStatus: RouteMetrics, URLSessionWebSocketDelegate, @unchecked Sendable {
-    private let lock = NSLock()
-    private var connected = false
-
-    var opened: Bool { lock.withLock { connected } }
-
-    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {
-        lock.withLock { connected = true }
-    }
-
-}
-
 enum RoutedError: LocalizedError {
     case missingSelector, selectionChanged, unknownNode, exitUnknown, incompleteDownload, unverified, rollbackMismatch, groupUsedByRules, evidenceExpired
 
@@ -304,7 +237,7 @@ enum RoutedError: LocalizedError {
     }
 }
 
-private class RouteMetrics: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+private final class RouteMetrics: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     struct Snapshot {
         let localPort: Int?
         let duration: TimeInterval?

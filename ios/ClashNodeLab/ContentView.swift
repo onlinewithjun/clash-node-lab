@@ -69,13 +69,17 @@ struct ContentView: View {
                     Text("按节点标签过滤地区。先测通用延迟，再复测通过初筛的节点。")
                 }
 
-                Section("独立测速与选线") {
+                Section {
                     Toggle("下载、出口和站点状态", isOn: $routedTests).disabled(working != nil)
                     Button("配置独立测速通道") { shownProbeSetup = true }
                     if let previousRoute {
                         Button("撤回上次选线 · \(previousRoute.group)") { undoRoute(previousRoute) }
                             .disabled(working != nil || demo)
                     }
+                } header: {
+                    Text("下载、出口与切换节点")
+                } footer: {
+                    Text("开启后通过专用通道测下载速度和出口。实测速率以 Mbps 显示。出口核验通过后，可从结果手动切换节点。")
                 }
 
                 if let report { reportSummary(report) }
@@ -268,9 +272,9 @@ struct ContentView: View {
                 ? min(report.finalists.count, report.routedNodeLimit ?? report.finalists.count) : report.finalists.count
             Section {
                 if ranked.isEmpty {
-                    Text("暂无结果").foregroundStyle(.secondary)
+                    Text(target == .download ? "本轮暂无下载结果" : "暂无结果").foregroundStyle(.secondary)
                 } else if leaders.isEmpty {
-                    Text("没有可排序的延迟").foregroundStyle(.secondary)
+                    Text(target == .download ? "没有已核验的下载速率" : "没有可排序的延迟").foregroundStyle(.secondary)
                 }
                 ForEach(Array(leaders.enumerated()), id: \.element.id) { pair in
                     resultRow(pair.element, rank: pair.offset + 1)

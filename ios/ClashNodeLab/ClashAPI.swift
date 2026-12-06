@@ -67,10 +67,12 @@ struct Measurement: Identifiable, Codable, Sendable {
     }
 }
 
-enum ProbeTarget: String, CaseIterable, Identifiable, Codable, Sendable {
-    case health, chatGPT, codex, antigravity, google, download
+enum ProbeTarget: String, Identifiable, Codable, Sendable {
+    case health, chatGPT, google, x, youtube, download
+    // Keep these keys so test history from earlier app versions still decodes.
+    case codex, antigravity
 
-    static let sites: [Self] = [.chatGPT, .codex, .antigravity, .google]
+    static let sites: [Self] = [.chatGPT, .google, .x, .youtube]
     var id: Self { self }
 
     var title: String {
@@ -80,6 +82,8 @@ enum ProbeTarget: String, CaseIterable, Identifiable, Codable, Sendable {
         case .codex: "Codex"
         case .antigravity: "Antigravity"
         case .google: "Google"
+        case .x: "X"
+        case .youtube: "YouTube"
         case .download: "下载速率"
         }
     }
@@ -91,6 +95,8 @@ enum ProbeTarget: String, CaseIterable, Identifiable, Codable, Sendable {
         case .codex: "https://chatgpt.com/backend-api/codex/responses"
         case .antigravity: "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist"
         case .google: "https://www.google.com/"
+        case .x: "https://x.com/"
+        case .youtube: "https://www.youtube.com/"
         case .download: "https://speed.cloudflare.com/__down"
         }
         return URL(string: address)!

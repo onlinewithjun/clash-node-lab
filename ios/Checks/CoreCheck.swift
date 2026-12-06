@@ -16,6 +16,11 @@ struct CoreCheck {
         precondition(url.queryItems?.first?.value == target && url.percentEncodedQuery!.contains("%2B"))
         precondition(request.httpMethod == "GET" && request.value(forHTTPHeaderField: "Authorization") == "Bearer test-only")
 
+        precondition(ProbeTarget.sites == [.chatGPT, .google, .x, .youtube])
+        precondition(ProbeTarget.sites.map(\.url.host) == ["chatgpt.com", "www.google.com", "x.com", "www.youtube.com"])
+        let archivedTargets = try JSONDecoder().decode([ProbeTarget].self, from: Data(#"["codex","antigravity"]"#.utf8))
+        precondition(archivedTargets == [.codex, .antigravity])
+
         let ranking = Measurement.ranked([
             Measurement(node: Node(name: "B", type: "demo"), failure: "timeout"),
             Measurement(node: Node(name: "A", type: "demo"), delay: 100),

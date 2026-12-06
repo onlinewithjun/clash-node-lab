@@ -91,11 +91,11 @@
             isa = XCBuildConfiguration;
             buildSettings = {
                 CODE_SIGN_STYLE = Automatic;
-                CURRENT_PROJECT_VERSION = 3;
+                CURRENT_PROJECT_VERSION = 4;
                 GENERATE_INFOPLIST_FILE = NO;
                 INFOPLIST_FILE = ClashNodeLab/Info.plist;
                 LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks");
-                MARKETING_VERSION = 0.2.1;
+                MARKETING_VERSION = 0.2.2;
                 PRODUCT_BUNDLE_IDENTIFIER = com.clashnodelab.personal;
                 PRODUCT_NAME = "$(TARGET_NAME)";
                 SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -107,11 +107,11 @@
             isa = XCBuildConfiguration;
             buildSettings = {
                 CODE_SIGN_STYLE = Automatic;
-                CURRENT_PROJECT_VERSION = 3;
+                CURRENT_PROJECT_VERSION = 4;
                 GENERATE_INFOPLIST_FILE = NO;
                 INFOPLIST_FILE = ClashNodeLab/Info.plist;
                 LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks");
-                MARKETING_VERSION = 0.2.1;
+                MARKETING_VERSION = 0.2.2;
                 PRODUCT_BUNDLE_IDENTIFIER = com.clashnodelab.personal;
                 PRODUCT_NAME = "$(TARGET_NAME)";
                 SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
